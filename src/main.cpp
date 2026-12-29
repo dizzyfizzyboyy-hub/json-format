@@ -6,29 +6,35 @@
 #include <vector>
 #include <cstdlib>
 
-// json-format: pretty-print JSON from stdin or a file.
-// Usage: json-format [file]  (reads stdin if no file)
-// Options: --indent N (default 2), --compact
-// Returns: 0 on success, 1 on parse error, 2 on IO error.
+// json-format: pretty-print JSON (or render as ASCII tree).
+// Usage: json-format [file] [--indent N] [--compact] [--tree] [--color]
+// Exit: 0 ok, 1 parse error, 2 IO error.
 
 static int indent = 2;
 static bool compact = false;
+static bool treeMode = false;
+static bool color = false;
 
-static void printUsage() {
-    std::cerr << "json-format: pretty-print JSON\n"
-              << "Usage: json-format [file] [--indent N] [--compact]\n";
+static void enableVT() {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    if (GetConsoleMode(h, &mode)) SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
 }
 
-static std::string readFile(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return "";
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
-}
+static const char* C_KEY   = "\x1b[36m";
+static const char* C_STR   = "\x1b[32m";
+static const char* C_NUM   = "\x1b[33m";
+static const char* C_BOOL  = "\x1b[35m";
+static const char* C_NULL  = "\x1b[90m";
+static const char* C_RESET = "\x1b[0m";
 
-// Minimal tokenizer + recursive descent pretty printer.
-// Supports objects, arrays, strings, numbers, true/false/null.
+struct Node {
+    enum Type { OBJ, ARR, STR, NUM, BOOL, NUL } type = NUL;
+    std::string value;
+    std::vector<std::pair<std::string, Node>> obj;
+    std::vector<Node> arr;
+};
+
 struct Tok { enum Type { LBR, RBR, LCB, RCB, COL, COM, STR, NUM, TRU, FAL, NUL, END } t; std::string v; };
 
 static std::vector<Tok> toks;
@@ -72,60 +78,187 @@ static bool tokenize(const std::string& s) {
     }
 }
 
+static bool parseValue(Node& n);
+
+static bool parseArray(Node& n) {
+    if (ti>=toks.size() || toks[ti].t!=Tok::LBR) return false;
+    ti++;
+    n.type = Node::ARR;
+    if (ti<toks.size() && toks[ti].t==Tok::RBR) { ti++; return true; }
+    while (true) {
+        Node v;
+        if (!parseValue(v)) return false;
+        n.arr.push_back(v);
+        if (ti<toks.size() && toks[ti].t==Tok::COM) { ti++; }
+        else if (ti<toks.size() && toks[ti].t==Tok::RBR) { ti++; return true; }
+        else return false;
+    }
+}
+
+static bool parseObject(Node& n) {
+    if (ti>=toks.size() || toks[ti].t!=Tok::LCB) return false;
+    ti++;
+    n.type = Node::OBJ;
+    if (ti<toks.size() && toks[ti].t==Tok::RCB) { ti++; return true; }
+    while (true) {
+        if (ti>=toks.size() || toks[ti].t!=Tok::STR) return false;
+        std::string key = toks[ti].v; ti++;
+        if (ti>=toks.size() || toks[ti].t!=Tok::COL) return false;
+        ti++;
+        Node v;
+        if (!parseValue(v)) return false;
+        n.obj.push_back({key, v});
+        if (ti<toks.size() && toks[ti].t==Tok::COM) { ti++; }
+        else if (ti<toks.size() && toks[ti].t==Tok::RCB) { ti++; return true; }
+        else return false;
+    }
+}
+
+static bool parseValue(Node& n) {
+    if (ti>=toks.size()) return false;
+    switch (toks[ti].t) {
+        case Tok::STR:  n.type=Node::STR; n.value=toks[ti].v; ti++; return true;
+        case Tok::NUM:  n.type=Node::NUM; n.value=toks[ti].v; ti++; return true;
+        case Tok::TRU:  n.type=Node::BOOL; n.value="true"; ti++; return true;
+        case Tok::FAL:  n.type=Node::BOOL; n.value="false"; ti++; return true;
+        case Tok::NUL:  n.type=Node::NUL; n.value="null"; ti++; return true;
+        case Tok::LBR:  return parseArray(n);
+        case Tok::LCB:  return parseObject(n);
+        default: return false;
+    }
+}
+
 static void indentN(int n) { for (int i=0;i<n;i++) std::cout << ' '; }
 static void nl(int n) { if (!compact) { std::cout << '\n'; indentN(n); } }
 
-static bool parseValue(int depth);
+static void prettyStr(const Node& n) {
+    if (color) std::cout << C_STR;
+    std::cout << '"' << n.value << '"';
+    if (color) std::cout << C_RESET;
+}
+static void prettyNum(const Node& n) {
+    if (color) std::cout << C_NUM;
+    std::cout << n.value;
+    if (color) std::cout << C_RESET;
+}
+static void prettyBool(const Node& n) {
+    if (color) std::cout << C_BOOL;
+    std::cout << n.value;
+    if (color) std::cout << C_RESET;
+}
+static void prettyNull(const Node& n) {
+    if (color) std::cout << C_NULL;
+    std::cout << "null";
+    if (color) std::cout << C_RESET;
+}
 
-static bool parseArray(int depth) {
-    if (ti>=toks.size() || toks[ti].t!=Tok::LBR) return false;
-    ti++;
-    std::cout << '[';
-    if (ti<toks.size() && toks[ti].t==Tok::RBR) { ti++; std::cout << ']'; return true; }
-    while (true) {
-        nl(depth+1);
-        if (!parseValue(depth+1)) return false;
-        if (ti<toks.size() && toks[ti].t==Tok::COM) { ti++; std::cout << ','; }
-        else if (ti<toks.size() && toks[ti].t==Tok::RBR) { ti++; nl(depth); std::cout << ']'; return true; }
-        else return false;
+static void pretty(const Node& n, int depth) {
+    switch (n.type) {
+        case Node::STR:  prettyStr(n); break;
+        case Node::NUM:  prettyNum(n); break;
+        case Node::BOOL: prettyBool(n); break;
+        case Node::NUL:  prettyNull(n); break;
+        case Node::ARR:
+            std::cout << '[';
+            if (n.arr.empty()) { std::cout << ']'; break; }
+            for (size_t i=0;i<n.arr.size();i++) {
+                nl(depth+1);
+                pretty(n.arr[i], depth+1);
+                if (i+1<n.arr.size()) std::cout << ',';
+            }
+            nl(depth);
+            std::cout << ']';
+            break;
+        case Node::OBJ:
+            std::cout << '{';
+            if (n.obj.empty()) { std::cout << '}'; break; }
+            for (size_t i=0;i<n.obj.size();i++) {
+                nl(depth+1);
+                if (color) std::cout << C_KEY;
+                std::cout << '"' << n.obj[i].first << '"';
+                if (color) std::cout << C_RESET;
+                std::cout << ':';
+                if (!compact) std::cout << ' ';
+                pretty(n.obj[i].second, depth+1);
+                if (i+1<n.obj.size()) std::cout << ',';
+            }
+            nl(depth);
+            std::cout << '}';
+            break;
     }
 }
 
-static bool parseObject(int depth) {
-    if (ti>=toks.size() || toks[ti].t!=Tok::LCB) return false;
-    ti++;
-    std::cout << '{';
-    if (ti<toks.size() && toks[ti].t==Tok::RCB) { ti++; std::cout << '}'; return true; }
-    while (true) {
-        if (ti>=toks.size() || toks[ti].t!=Tok::STR) return false;
-        std::cout << '"' << toks[ti].v << '"';
-        ti++;
-        if (ti>=toks.size() || toks[ti].t!=Tok::COL) return false;
-        ti++;
-        std::cout << ':';
-        if (!compact) std::cout << ' ';
-        if (!parseValue(depth+1)) return false;
-        if (ti<toks.size() && toks[ti].t==Tok::COM) { ti++; std::cout << ','; }
-        else if (ti<toks.size() && toks[ti].t==Tok::RCB) { ti++; nl(depth); std::cout << '}'; return true; }
-        else return false;
-        if (ti>=toks.size()) return false;
-        if (toks[ti].t==Tok::RCB) { ti++; nl(depth); std::cout << '}'; return true; }
-        nl(depth+1);
+static void tree(const Node& n, const std::string& prefix, bool last, const std::string& label) {
+    std::cout << prefix;
+    if (!label.empty()) {
+        std::cout << (last ? "\\-- " : "+-- ");
+    }
+    if (!label.empty()) {
+        if (color) std::cout << C_KEY;
+        std::cout << label;
+        if (color) std::cout << C_RESET;
+        std::cout << ": ";
+    }
+    switch (n.type) {
+        case Node::STR:
+            if (color) std::cout << C_STR;
+            std::cout << '"' << n.value << '"';
+            if (color) std::cout << C_RESET;
+            std::cout << '\n';
+            break;
+        case Node::NUM:
+            if (color) std::cout << C_NUM;
+            std::cout << n.value;
+            if (color) std::cout << C_RESET;
+            std::cout << '\n';
+            break;
+        case Node::BOOL:
+            if (color) std::cout << C_BOOL;
+            std::cout << n.value;
+            if (color) std::cout << C_RESET;
+            std::cout << '\n';
+            break;
+        case Node::NUL:
+            if (color) std::cout << C_NULL;
+            std::cout << "null";
+            if (color) std::cout << C_RESET;
+            std::cout << '\n';
+            break;
+        case Node::ARR: {
+            std::cout << "[array, " << n.arr.size() << " items]\n";
+            std::string childPrefix = prefix + (label.empty() ? "" : (last ? "    " : "|   "));
+            for (size_t i=0;i<n.arr.size();i++) {
+                tree(n.arr[i], childPrefix, i+1==n.arr.size(), "[" + std::to_string(i) + "]");
+            }
+            break;
+        }
+        case Node::OBJ: {
+            std::cout << "{object, " << n.obj.size() << " keys}\n";
+            std::string childPrefix = prefix + (label.empty() ? "" : (last ? "    " : "|   "));
+            for (size_t i=0;i<n.obj.size();i++) {
+                tree(n.obj[i].second, childPrefix, i+1==n.obj.size(), n.obj[i].first);
+            }
+            break;
+        }
     }
 }
 
-static bool parseValue(int depth) {
-    if (ti>=toks.size()) return false;
-    switch (toks[ti].t) {
-        case Tok::STR: std::cout << '"' << toks[ti].v << '"'; ti++; return true;
-        case Tok::NUM: std::cout << toks[ti].v; ti++; return true;
-        case Tok::TRU: std::cout << "true"; ti++; return true;
-        case Tok::FAL: std::cout << "false"; ti++; return true;
-        case Tok::NUL: std::cout << "null"; ti++; return true;
-        case Tok::LBR: return parseArray(depth);
-        case Tok::LCB: return parseObject(depth);
-        default: return false;
-    }
+static std::string readFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return "";
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+static void printUsage() {
+    std::cerr << "json-format: pretty-print JSON (or ASCII tree)\n"
+              << "Usage: json-format [file] [--indent N] [--compact] [--tree] [--color]\n"
+              << "  file      read from file (default: stdin)\n"
+              << "  --indent  spaces per level (default 2)\n"
+              << "  --compact single line\n"
+              << "  --tree    render as ASCII tree\n"
+              << "  --color   ANSI colors\n";
 }
 
 int main(int argc, char** argv) {
@@ -134,19 +267,31 @@ int main(int argc, char** argv) {
         std::string a=argv[i];
         if (a=="--indent" && i+1<argc) { indent=std::atoi(argv[++i]); if (indent<0) indent=0; }
         else if (a=="--compact") compact=true;
+        else if (a=="--tree") treeMode=true;
+        else if (a=="--color") color=true;
         else if (a=="-h"||a=="--help") { printUsage(); return 0; }
         else path=a;
     }
+    if (color) enableVT();
+
     std::string src;
     if (path.empty()) {
         std::ostringstream ss; ss << std::cin.rdbuf(); src=ss.str();
     } else {
         src=readFile(path);
-        if (src.empty() && path.size()>0) { std::cerr << "cannot read " << path << "\n"; return 2; }
+        if (src.empty()) { std::cerr << "cannot read " << path << "\n"; return 2; }
     }
     if (!tokenize(src)) { std::cerr << "tokenize error\n"; return 1; }
-    if (!parseValue(0)) { std::cerr << "parse error\n"; return 1; }
+
+    Node root;
+    if (!parseValue(root)) { std::cerr << "parse error\n"; return 1; }
     if (ti<toks.size() && toks[ti].t!=Tok::END) { std::cerr << "trailing data\n"; return 1; }
-    if (!compact) std::cout << '\n';
+
+    if (treeMode) {
+        tree(root, "", true, "");
+    } else {
+        pretty(root, 0);
+        if (!compact) std::cout << '\n';
+    }
     return 0;
 }
